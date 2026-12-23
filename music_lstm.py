@@ -7,12 +7,10 @@ import torch
 import torch.nn as nn
 from music21 import chord, corpus, interval, note, pitch, stream, tempo
 
-SEQ = 3266
+SEQ = 16 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-6
 def encode(score, mono):
-    # Transpunem in Do major / La minor ca sa micsoram vocabularul
     key = score.analyze("key")
     target = pitch.Pitch("C" if key.mode == "major" else "A")
     score = score.transpose(interval.Interval(key.tonic, target))
@@ -23,11 +21,13 @@ def encode(score, mono):
         dur = round(float(el.quarterLength) * 4) / 4
         if dur <= 0:
             continue
-        if el.isRest:
-            name = "R"
+        dur = min(dur, 4.0)
+        midis = [] if el.isRest else sorted({p.midi for p in el.pitches})
+        if mono:
+            tokens.append(f"{midis[0] if midis else 'R'}_{dur}")
         else:
-            name = ".".join(str(m) for m in sorted({p.midi for p in el.pitches}))
-        tokens.append(f"{name}_{min(dur, 4.0)}")
+            tokens += [str(m) for m in midis] or ["R"]
+            tokens.append(f"D{dur}")
     return tokens
 
 
@@ -36,12 +36,11 @@ def load_songs(n, mono):
     return [encode(corpus.parse(p), mono) for p in paths]
 
 
-def make_pairs(songs, stoi):
-    """X = SEQ evenimente, Y = urmatoarele SEQ evenimente."""
+def make_pairs(songs, stoi, stride=1):
     X, Y = [], []
     for song in songs:
         ids = [stoi[t] for t in song]
-        for i in range(0, len(ids) - 2 * SEQ + 1, 4):
+        for i in range(0, len(ids) - 2 * SEQ + 1, stride):
             X.append(ids[i:i + SEQ])
             Y.append(ids[i + SEQ:i + 2 * SEQ])
     return torch.tensor(X), torch.tensor(Y)
@@ -49,11 +48,11 @@ def make_pairs(songs, stoi):
 
 # ---------- Model ----------
 class Seq2Seq(nn.Module):
-    def __init__(self, vocab, emb=128, hidden=256):
+    def __init__(self, vocab, emb=64, hidden=128):
         super().__init__()
         self.emb = nn.Embedding(vocab, emb)
-        self.encoder = nn.LSTM(emb, hidden, 2, batch_first=True, dropout=0.3)
-        self.decoder = nn.LSTM(emb, hidden, 2, batch_first=True, dropout=0.3)
+        self.encoder = nn.LSTM(emb, hidden, 2, batch_first=True, dropout=0.5)
+        self.decoder = nn.LSTM(emb, hidden, 2, batch_first=True, dropout=0.5)
         self.out = nn.Linear(hidden, vocab)
 
     def forward(self, src, dec_in):
@@ -62,18 +61,20 @@ class Seq2Seq(nn.Module):
         return self.out(y)
 
 
-# ---------- Antrenare ----------
+# ----------Train----------
 def train(args):
     songs = load_songs(args.songs, args.mono)
     itos = sorted({t for s in songs for t in s})
     stoi = {t: i for i, t in enumerate(itos)}
 
-    # Split pe piese, ca ferestrele din validare sa nu se suprapuna cu train
+    # Split 80/10/10 
     random.shuffle(songs)
     cut = max(1, len(songs) // 10)
-    Xv, Yv = make_pairs(songs[:cut], stoi)
-    X, Y = make_pairs(songs[cut:], stoi)
-    print(f"vocabular={len(itos)} train={len(X)} val={len(Xv)}")
+    stride = 1 if args.mono else 3
+    Xt, Yt = make_pairs(songs[:cut], stoi, stride)
+    Xv, Yv = make_pairs(songs[cut:2 * cut], stoi, stride)
+    X, Y = make_pairs(songs[2 * cut:], stoi, stride)
+    print(f"vocabular={len(itos)} train={len(X)} val={len(Xv)} test={len(Xt)}")
 
     model = Seq2Seq(len(itos)).to(DEVICE)
     opt = torch.optim.Adam(model.parameters(), lr=2e-3)
@@ -84,6 +85,13 @@ def train(args):
         # teacher forcing: decoderul primeste tokenul anterior corect
         dec_in = torch.cat([x[:, -1:], y[:, :-1]], dim=1)
         return loss_fn(model(x, dec_in).flatten(0, 1), y.flatten())
+
+    @torch.no_grad()
+    def evaluate(Xe, Ye):
+        model.eval()
+        total = sum(loss_of(Xe[i], Ye[i]).item() * len(i)
+                    for i in torch.arange(len(Xe)).split(64))
+        return total / max(1, len(Xe))
 
     best = float("inf")
     for epoch in range(1, args.epochs + 1):
@@ -96,17 +104,19 @@ def train(args):
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             total += loss.item() * len(idx)
-        model.eval()
-        with torch.no_grad():
-            val = loss_of(Xv, Yv).item() if len(Xv) else total / len(X)
+        val = evaluate(Xv, Yv)
         print(f"epoca {epoch}: train={total / len(X):.3f} val={val:.3f}")
         if val < best:
             best = val
             torch.save({"model": model.state_dict(), "itos": itos,
-                        "seeds": X[::50], "mono": args.mono}, args.model)
+                        "seeds": X[::50], "mono": args.mono, "seq": SEQ}, args.model)
+
+    # Test
+    model.load_state_dict(torch.load(args.model, map_location=DEVICE)["model"])
+    print(f"TEST: loss={evaluate(Xt, Yt):.3f} (val minim={best:.3f})")
 
 
-# ---------- Generare ----------
+# ---------- Generate----------
 @torch.no_grad()
 def sample(model, seed, length, temperature):
     """temperature < 1: predictibil; > 1: creativ."""
@@ -125,16 +135,23 @@ def sample(model, seed, length, temperature):
     return result[:length]
 
 
-def parse(token):
-    name, dur = token.split("_")
-    pitches = [] if name == "R" else [int(p) for p in name.split(".")]
-    return pitches, float(dur)
-
-
-def save_midi(tokens, path, bpm):
-    s = stream.Stream([tempo.MetronomeMark(number=bpm)])
+def to_events(tokens, mono):
+    events, pitches = [], []
     for t in tokens:
-        pitches, dur = parse(t)
+        if mono:
+            name, dur = t.split("_")
+            events.append(([] if name == "R" else [int(name)], float(dur)))
+        elif t.startswith("D"):
+            events.append((pitches, float(t[1:])))
+            pitches = []
+        elif t != "R":
+            pitches.append(int(t))
+    return events
+
+
+def save_midi(events, path, bpm):
+    s = stream.Stream([tempo.MetronomeMark(number=bpm)])
+    for pitches, dur in events:
         if not pitches:
             el = note.Rest()
         else:
@@ -144,11 +161,9 @@ def save_midi(tokens, path, bpm):
     s.write("midi", fp=path)
 
 
-def save_wav(tokens, path, bpm, sr=22050):
-    """Sintetizator simplu: fundamentala + 2 armonice, cu fade."""
+def save_wav(events, path, bpm, sr=22050):
     chunks = []
-    for t in tokens:
-        pitches, dur = parse(t)
+    for pitches, dur in events:
         n = int(sr * dur * 60 / bpm)
         time = np.arange(n) / sr
         sound = np.zeros(n)
@@ -171,15 +186,18 @@ def save_wav(tokens, path, bpm, sr=22050):
 
 
 def generate(args):
+    global SEQ
     ck = torch.load(args.model, map_location=DEVICE)
+    SEQ = ck.get("seq", 16)
     model = Seq2Seq(len(ck["itos"])).to(DEVICE)
     model.load_state_dict(ck["model"])
     seed = ck["seeds"][random.randrange(len(ck["seeds"]))]
-    ids = sample(model, seed, args.length, args.temperature)
-    tokens = [ck["itos"][i] for i in ids]
+    length = args.length or (128 if ck["mono"] else 600)
+    ids = sample(model, seed, length, args.temperature)
+    events = to_events([ck["itos"][i] for i in ids], ck["mono"])
     name = f"out_{'mono' if ck['mono'] else 'poly'}_t{args.temperature}"
-    save_midi(tokens, name + ".mid", args.bpm)
-    save_wav(tokens, name + ".wav", args.bpm)
+    save_midi(events, name + ".mid", args.bpm)
+    save_wav(events, name + ".wav", args.bpm)
     print(f"salvat {name}.mid si {name}.wav")
 
 
@@ -188,13 +206,15 @@ if __name__ == "__main__":
     p.add_argument("cmd", choices=["train", "generate"])
     p.add_argument("--mono", action="store_true")
     p.add_argument("--songs", type=int, default=300)
-    p.add_argument("--epochs", type=int, default=40)
+    p.add_argument("--epochs", type=int, default=8)
     p.add_argument("--model", default=None)
     p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--length", type=int, default=128)
+    p.add_argument("--length", type=int, default=None)
     p.add_argument("--bpm", type=int, default=90)
     args = p.parse_args()
     if args.temperature <= 0:
         p.error("--temperature trebuie sa fie > 0")
     args.model = args.model or ("model_mono.pt" if args.mono else "model_poly.pt")
+    if not args.mono and args.cmd == "train":
+        SEQ = 48
     train(args) if args.cmd == "train" else generate(args)
