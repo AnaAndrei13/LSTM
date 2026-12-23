@@ -1,9 +1,3 @@
-"""Generare de muzica cu un LSTM sequence-to-sequence (encoder-decoder).
-
-python music_lstm.py train
-python music_lstm.py generate --temperature 0.8
-Adauga --mono la ambele comenzi pentru varianta fara polifonie.
-"""
 import argparse
 import random
 import wave
@@ -13,13 +7,11 @@ import torch
 import torch.nn as nn
 from music21 import chord, corpus, interval, note, pitch, stream, tempo
 
-SEQ = 32  # evenimente in encoder si in decoder
+SEQ = 3266
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-
-# ---------- Date ----------
+6
 def encode(score, mono):
-    """Piesa -> lista de tokeni 'pitch.pitch_durata' ('R' = pauza)."""
     # Transpunem in Do major / La minor ca sa micsoram vocabularul
     key = score.analyze("key")
     target = pitch.Pitch("C" if key.mode == "major" else "A")
